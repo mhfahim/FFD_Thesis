@@ -1,0 +1,21 @@
+run:
+  name: "baseline_dev"
+  seed: 42
+  deterministic: true
+  output_root: "outputs"
+
+data:
+  dataset_name: "ibm_aml_kaggle"
+  data_root: "data"
+
+model:
+  kind: "classical_smoke"
+  params: {}
+
+training:
+  epochs: 1
+  batch_size: 256
+  lr: 0.001
+
+eval:
+  metrics: ["accuracy", "f1"]
