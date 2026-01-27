@@ -1,0 +1,44 @@
+run:
+  name: cp4_threshold_full
+  seed: 123
+  deterministic: true
+  output_root: outputs
+
+cp4:
+  # Input data
+  csv_path: data/raw/kaggle_extracted/HI-Small_Trans.csv
+  target_col: "Is Laundering"
+
+  # FULL MODE
+  max_rows: null
+  test_size: 0.2
+
+  # Columns to drop (leakage / non-features)
+  drop_cols:
+    - "Timestamp"
+
+  # Treat low-unique numeric columns as categorical
+  categorical_max_unique: 200
+
+  # Model
+  model: lgbm
+  class_weight: balanced
+  lgbm:
+    n_estimators: 800
+    learning_rate: 0.05
+    num_leaves: 64
+    max_depth: -1
+    min_child_samples: 100
+    subsample: 0.8
+    colsample_bytree: 0.8
+    reg_alpha: 0.0
+    reg_lambda: 0.0
+
+  # ✅ BUSINESS THRESHOLD RULE (FINAL)
+  # Maximize recall subject to precision ≥ 10%
+  threshold_metric: "recall"
+  threshold_grid_points: 101
+  min_precision: 0.10
+  min_recall: 0.0
+
+  output_subdir: cp4
