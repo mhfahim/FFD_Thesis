@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 from pathlib import Path
 
@@ -12,6 +11,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score
 from sklearn.model_selection import train_test_split
 
+from thesis.data.cp1_ingest import run_cp1_ingest_and_audit
 from thesis.utils.env import write_env_snapshot
 from thesis.utils.logging import make_logger
 from thesis.utils.paths import make_run_dir
@@ -20,8 +20,7 @@ from thesis.utils.seed import set_global_seed
 
 def get_git_sha() -> str:
     try:
-        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-        return sha
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     except Exception:
         return "nogit"
 
@@ -58,7 +57,9 @@ def main() -> int:
 
     # Save git + config snapshot
     save_json(run_paths.run_dir / "git.json", {"sha": git_sha})
-    (run_paths.run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    (run_paths.run_dir / "config.yaml").write_text(
+        yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8"
+    )
 
     # Environment snapshot
     write_env_snapshot(run_paths.run_dir)
@@ -66,8 +67,32 @@ def main() -> int:
     # Determinism
     set_global_seed(seed=seed, deterministic=deterministic)
 
-    # --- CP-0 smoke pipeline (synthetic, deterministic) ---
-    # We do NOT depend on real data yet; CP-0 must always run.
+    # ---- CP-1: Full dataset ingestion + audit ----
+    # If config contains "cp1", run CP-1 and exit.
+    if "cp1" in cfg and cfg["cp1"] is not None:
+        audit_dir = run_paths.run_dir / cfg["cp1"].get("output_audit_subdir", "audit")
+        res = run_cp1_ingest_and_audit(
+            raw_extracted_dir=cfg["cp1"]["raw_extracted_dir"],
+            interim_dir=cfg["cp1"]["interim_dir"],
+            audit_dir=audit_dir,
+            max_files=cfg["cp1"].get("max_files", None),
+            sample_rows_per_file=int(cfg["cp1"].get("sample_rows_per_file", 0)),
+            chunk_rows=int(cfg["cp1"].get("chunk_rows", 500000)),
+            write_interim_parquet=bool(cfg["cp1"].get("write_interim_parquet", True)),
+        )
+        logger.info("CP-1 audit complete.")
+        metrics = {
+            "cp_stage": "cp1",
+            "files_found": res.manifest["files_found"],
+            "global_rows_counted": res.manifest["global_rows_counted"],
+            "num_duplicate_groups": res.duplicates["num_duplicate_groups"],
+            "seed": seed,
+            "run_name": run_name,
+        }
+        save_json(run_paths.run_dir / "metrics.json", metrics)
+        return 0
+
+    # ---- CP-0 smoke pipeline (synthetic, deterministic) ----
     rng = np.random.default_rng(seed)
     n = 5000
     d = 12
@@ -87,6 +112,7 @@ def main() -> int:
     pred = clf.predict(X_test)
 
     metrics = {
+        "cp_stage": "cp0",
         "accuracy": float(accuracy_score(y_test, pred)),
         "f1": float(f1_score(y_test, pred)),
         "seed": seed,
