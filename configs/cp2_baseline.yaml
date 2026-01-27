@@ -1,0 +1,15 @@
+run:
+  name: cp2_baseline_fast
+  seed: 123
+  deterministic: true
+  output_root: outputs
+
+cp2:
+  csv_path: data/raw/kaggle_extracted/HI-Small_Trans.csv
+  target_col: "Is Laundering"
+  id_col: null
+  max_rows: null
+  test_size: 0.2
+  drop_cols:
+    - "Timestamp"
+  categorical_max_unique: 100

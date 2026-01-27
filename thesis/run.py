@@ -92,6 +92,30 @@ def main() -> int:
         save_json(run_paths.run_dir / "metrics.json", metrics)
         return 0
 
+    # ---- CP-2: Classical baseline ----
+    if "cp2" in cfg and cfg["cp2"] is not None:
+        from thesis.models.cp2_baseline import run_cp2_train_baseline
+
+        res = run_cp2_train_baseline(
+            csv_path=cfg["cp2"]["csv_path"],
+            target_col=cfg["cp2"]["target_col"],
+            run_dir=run_paths.run_dir / cfg["cp2"].get("output_subdir", "cp2"),
+            seed=seed,
+            test_size=float(cfg["cp2"].get("test_size", 0.2)),
+            id_col=cfg["cp2"].get("id_col", None),
+            drop_cols=cfg["cp2"].get("drop_cols", []),
+            categorical_max_unique=int(cfg["cp2"].get("categorical_max_unique", 100)),
+            max_rows=cfg["cp2"].get("max_rows", 200000),
+        )
+        logger.info(f"CP-2 metrics: {res.metrics}")
+        # Optional: also persist a top-level metrics.json for easy checking
+        try:
+            out_metrics = {"cp_stage": "cp2", **dict(res.metrics), "seed": seed, "run_name": run_name}
+            save_json(run_paths.run_dir / "metrics.json", out_metrics)
+        except Exception:
+            pass
+        return 0
+
     # ---- CP-0 smoke pipeline (synthetic, deterministic) ----
     rng = np.random.default_rng(seed)
     n = 5000
