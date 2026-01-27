@@ -1,0 +1,16 @@
+run:
+  name: "cp1_full_ingest"
+  seed: 123
+  deterministic: true
+  output_root: "outputs"
+
+cp1:
+  raw_extracted_dir: "data/raw/kaggle_extracted"
+  interim_dir: "data/interim"
+  output_audit_subdir: "audit"
+
+  # performance / safety knobs
+  max_files: null          # null = all
+  sample_rows_per_file: 0  # 0 = no sampling; >0 = fast audit mode
+  chunk_rows: 500000       # adjust if RAM issues
+  write_interim_parquet: true

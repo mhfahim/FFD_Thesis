@@ -1,0 +1,22 @@
+run:
+  name: "dev_small"
+  seed: 123
+  deterministic: true
+  output_root: "outputs"
+
+data:
+  dataset_name: "ibm_aml_kaggle"
+  data_root: "data"
+  max_rows: 50000
+
+model:
+  kind: "classical_smoke"
+  params: {}
+
+training:
+  epochs: 1
+  batch_size: 256
+  lr: 0.001
+
+eval:
+  metrics: ["accuracy", "f1"]
