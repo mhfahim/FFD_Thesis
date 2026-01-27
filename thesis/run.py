@@ -72,7 +72,7 @@ def main() -> int:
     set_global_seed(seed=seed, deterministic=deterministic)
 
     # -----------------------
-    # Stage selector: CP-1 -> CP-2 -> CP-3, else CP-0 fallback
+    # Stage selector: CP-1 -> CP-2 -> CP-3 -> CP-4 -> CP-5, else CP-0 fallback
     # -----------------------
 
     # ---- CP-1: Full dataset ingestion + audit ----
@@ -140,6 +140,49 @@ def main() -> int:
         logger.info(f"CP-3 metrics: {res.metrics}")
         out_metrics = {"cp_stage": "cp3", **dict(res.metrics), "seed": seed, "run_name": run_name}
         save_json(run_paths.run_dir / "metrics.json", out_metrics)
+        return 0
+
+    # ---- CP-4: Threshold tuning + evaluation artifacts ----
+    if "cp4" in cfg and cfg["cp4"] is not None:
+        from thesis.models.cp4_threshold import run_cp4_thresholding
+
+        res = run_cp4_thresholding(
+            csv_path=cfg["cp4"]["csv_path"],
+            target_col=cfg["cp4"]["target_col"],
+            run_dir=run_paths.run_dir / cfg["cp4"].get("output_subdir", "cp4"),
+            seed=seed,
+            test_size=float(cfg["cp4"].get("test_size", 0.2)),
+            id_col=cfg["cp4"].get("id_col", None),
+            drop_cols=cfg["cp4"].get("drop_cols", []),
+            categorical_max_unique=int(cfg["cp4"].get("categorical_max_unique", 200)),
+            max_rows=cfg["cp4"].get("max_rows", 200000),
+            model=str(cfg["cp4"].get("model", "lgbm")),
+            class_weight=cfg["cp4"].get("class_weight", "balanced"),
+            lgbm_params=dict(cfg["cp4"].get("lgbm", {})),
+            threshold_metric=str(cfg["cp4"].get("threshold_metric", "f1")),
+            threshold_grid_points=int(cfg["cp4"].get("threshold_grid_points", 101)),
+            min_precision=float(cfg["cp4"].get("min_precision", 0.0)),
+            min_recall=float(cfg["cp4"].get("min_recall", 0.0)),
+        )
+        logger.info(f"CP-4 metrics: {res.metrics}")
+        try:
+            out_metrics = {"cp_stage": "cp4", **dict(res.metrics), "seed": seed, "run_name": run_name}
+            save_json(run_paths.run_dir / "metrics.json", out_metrics)
+        except Exception:
+            pass
+        return 0
+
+    # ---- CP-5: Final frozen model ----
+    if "cp5" in cfg and cfg["cp5"] is not None:
+        from thesis.models.cp5_final import run_cp5_final
+
+        res = run_cp5_final(
+            cfg=cfg["cp5"],
+            run_dir=run_paths.run_dir / cfg["cp5"].get("output_subdir", "cp5"),
+            seed=seed,
+        )
+        logger.info(f"CP-5 metrics: {res.metrics}")
+        save_json(run_paths.run_dir / "metrics.json", {"cp_stage": "cp5", **dict(res.metrics), "seed": seed, "run_name": run_name})
         return 0
 
     # ---- CP-0 smoke pipeline (synthetic, deterministic) ----

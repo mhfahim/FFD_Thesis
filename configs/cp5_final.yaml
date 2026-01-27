@@ -1,0 +1,10 @@
+run:
+  name: cp5_final
+  seed: 123
+  deterministic: true
+  output_root: outputs
+
+cp5:
+  cp4_run_dir: outputs/2026-01-28_030202__cp4_threshold_full__seed123__da64a18b/cp4
+  chosen_threshold: 0.95
+  output_subdir: cp5
