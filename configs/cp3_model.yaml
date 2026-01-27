@@ -1,0 +1,40 @@
+run:
+  name: cp3_model_fast
+  seed: 123
+  deterministic: true
+  output_root: outputs
+
+cp3:
+  csv_path: data/raw/kaggle_extracted/HI-Small_Trans.csv
+  target_col: "Is Laundering"
+
+  # limit rows for first run (set null for full)
+  max_rows: null
+
+  # split
+  test_size: 0.2
+
+  # columns to drop
+  drop_cols:
+    - "Timestamp"
+
+  # treat low-cardinality text as categorical
+  categorical_max_unique: 200
+
+  # imbalance handling
+  class_weight: "balanced"   # options: "balanced" or null
+
+  # model choice
+  model: "lgbm"              # options: "lgbm" or "logreg"
+
+  # LightGBM params (safe defaults)
+  lgbm:
+    n_estimators: 800
+    learning_rate: 0.05
+    num_leaves: 64
+    max_depth: -1
+    min_child_samples: 100
+    subsample: 0.8
+    colsample_bytree: 0.8
+    reg_alpha: 0.0
+    reg_lambda: 0.0

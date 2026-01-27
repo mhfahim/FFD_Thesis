@@ -31,6 +31,7 @@ def load_config(path: str) -> dict:
 
 
 def save_json(path: Path, obj: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
 
 
@@ -40,6 +41,9 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = load_config(args.config)
+
+    if "run" not in cfg:
+        raise KeyError("Config missing top-level 'run' section.")
 
     run_name = cfg["run"]["name"]
     seed = int(cfg["run"]["seed"])
@@ -67,8 +71,11 @@ def main() -> int:
     # Determinism
     set_global_seed(seed=seed, deterministic=deterministic)
 
+    # -----------------------
+    # Stage selector: CP-1 -> CP-2 -> CP-3, else CP-0 fallback
+    # -----------------------
+
     # ---- CP-1: Full dataset ingestion + audit ----
-    # If config contains "cp1", run CP-1 and exit.
     if "cp1" in cfg and cfg["cp1"] is not None:
         audit_dir = run_paths.run_dir / cfg["cp1"].get("output_audit_subdir", "audit")
         res = run_cp1_ingest_and_audit(
@@ -83,9 +90,9 @@ def main() -> int:
         logger.info("CP-1 audit complete.")
         metrics = {
             "cp_stage": "cp1",
-            "files_found": res.manifest["files_found"],
-            "global_rows_counted": res.manifest["global_rows_counted"],
-            "num_duplicate_groups": res.duplicates["num_duplicate_groups"],
+            "files_found": res.manifest.get("files_found"),
+            "global_rows_counted": res.manifest.get("global_rows_counted"),
+            "num_duplicate_groups": res.duplicates.get("num_duplicate_groups"),
             "seed": seed,
             "run_name": run_name,
         }
@@ -108,12 +115,31 @@ def main() -> int:
             max_rows=cfg["cp2"].get("max_rows", 200000),
         )
         logger.info(f"CP-2 metrics: {res.metrics}")
-        # Optional: also persist a top-level metrics.json for easy checking
-        try:
-            out_metrics = {"cp_stage": "cp2", **dict(res.metrics), "seed": seed, "run_name": run_name}
-            save_json(run_paths.run_dir / "metrics.json", out_metrics)
-        except Exception:
-            pass
+        # Persist a top-level metrics.json for easy checking
+        out_metrics = {"cp_stage": "cp2", **dict(res.metrics), "seed": seed, "run_name": run_name}
+        save_json(run_paths.run_dir / "metrics.json", out_metrics)
+        return 0
+
+    # ---- CP-3: Stronger model (LightGBM) ----
+    if "cp3" in cfg and cfg["cp3"] is not None:
+        from thesis.models.cp3_model import run_cp3_train_model
+
+        res = run_cp3_train_model(
+            csv_path=cfg["cp3"]["csv_path"],
+            target_col=cfg["cp3"]["target_col"],
+            run_dir=run_paths.run_dir / cfg["cp3"].get("output_subdir", "cp3"),
+            seed=seed,
+            test_size=float(cfg["cp3"].get("test_size", 0.2)),
+            drop_cols=cfg["cp3"].get("drop_cols", []),
+            categorical_max_unique=int(cfg["cp3"].get("categorical_max_unique", 200)),
+            max_rows=cfg["cp3"].get("max_rows", 200000),
+            class_weight=cfg["cp3"].get("class_weight", "balanced"),
+            model=cfg["cp3"].get("model", "lgbm"),
+            lgbm_params=cfg["cp3"].get("lgbm", {}),
+        )
+        logger.info(f"CP-3 metrics: {res.metrics}")
+        out_metrics = {"cp_stage": "cp3", **dict(res.metrics), "seed": seed, "run_name": run_name}
+        save_json(run_paths.run_dir / "metrics.json", out_metrics)
         return 0
 
     # ---- CP-0 smoke pipeline (synthetic, deterministic) ----
