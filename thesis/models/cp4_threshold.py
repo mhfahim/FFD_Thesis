@@ -44,9 +44,34 @@ def _save_json(path: Path, obj: Dict[str, Any]) -> None:
 
 
 def _load_csv(csv_path: str, max_rows: Optional[int]) -> pd.DataFrame:
+    """
+    Memory-safe loader:
+    - CSV: pandas (with low_memory)
+    - Parquet: DuckDB -> pandas (optionally limited by max_rows)
+    """
+    p = Path(csv_path)
+    suf = p.suffix.lower()
+
+    if suf == ".parquet":
+        try:
+            import duckdb
+        except ImportError as e:
+            raise ImportError("duckdb not installed. Run: python -m pip install -U duckdb") from e
+
+        con = duckdb.connect()
+        limit_sql = ""
+        if max_rows is not None:
+            limit_sql = f" LIMIT {int(max_rows)}"
+
+        # DuckDB reads parquet efficiently; LIMIT prevents huge RAM use
+        query = f"SELECT * FROM read_parquet('{p.as_posix()}'){limit_sql}"
+        return con.execute(query).fetch_df()
+
+    # CSV fallback
     if max_rows is None:
-        return pd.read_csv(csv_path)
-    return pd.read_csv(csv_path, nrows=int(max_rows))
+        return pd.read_csv(csv_path, low_memory=True)
+    return pd.read_csv(csv_path, nrows=int(max_rows), low_memory=True)
+
 
 
 def _split_features(
@@ -57,7 +82,7 @@ def _split_features(
     categorical_max_unique: int,
 ) -> Tuple[pd.DataFrame, pd.Series, List[str], List[str]]:
     if target_col not in df.columns:
-        raise ValueError(f"target_col '{target_col}' not found. Columns={list(df.columns)}")
+        raise ValueError(f"target_col '{target_col}' not found.")
 
     y = df[target_col].astype(int)
     X = df.drop(columns=[target_col])
@@ -86,7 +111,6 @@ def _split_features(
             else:
                 num_cols.append(c)
 
-    # ensure numeric are numeric
     for c in num_cols:
         X[c] = pd.to_numeric(X[c], errors="coerce")
 
@@ -94,17 +118,11 @@ def _split_features(
 
 
 def _prepare_for_lgbm(X: pd.DataFrame, num_cols: List[str], cat_cols: List[str]) -> pd.DataFrame:
-    """
-    Keep a pandas DataFrame so LightGBM can use native categorical splits.
-    This avoids OneHotEncoder -> huge sparse/dense matrices -> OOM.
-    """
     X2 = X.copy()
 
-    # numeric: float32 helps memory
     for c in num_cols:
         X2[c] = pd.to_numeric(X2[c], errors="coerce").astype("float32")
 
-    # categorical: category dtype (LightGBM handles it natively)
     for c in cat_cols:
         X2[c] = X2[c].astype("category")
 
@@ -117,7 +135,7 @@ def _build_lgbm(
     lgbm_params: Dict[str, Any],
 ) -> "lgb.LGBMClassifier":
     if lgb is None:
-        raise ImportError("lightgbm not installed. Run: python -m pip install -U lightgbm")
+        raise ImportError("lightgbm not installed")
 
     return lgb.LGBMClassifier(
         random_state=seed,
@@ -156,12 +174,10 @@ def _pick_threshold(
             elif metric == "recall":
                 score = r
             elif metric == "youdens_j":
-                tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
-                tpr = tp / (tp + fn) if (tp + fn) else 0.0
-                fpr = fp / (fp + tn) if (fp + tn) else 0.0
-                score = tpr - fpr
+                tn, fp, fn, tp = confusion_matrix(y_true, y_pred).ravel()
+                score = (tp / (tp + fn)) - (fp / (fp + tn))
             else:
-                raise ValueError(f"Unknown threshold_metric: {metric}")
+                raise ValueError(metric)
 
         rows.append(
             {
@@ -177,8 +193,7 @@ def _pick_threshold(
             best_score = score
             best_t = float(t)
 
-    table = pd.DataFrame(rows).sort_values("threshold").reset_index(drop=True)
-    return best_t, table
+    return best_t, pd.DataFrame(rows)
 
 
 def run_cp4_thresholding(
@@ -206,67 +221,56 @@ def run_cp4_thresholding(
     df = _load_csv(csv_path, max_rows=max_rows)
 
     X, y, num_cols, cat_cols = _split_features(
-        df=df,
-        target_col=target_col,
-        id_col=id_col,
-        drop_cols=drop_cols,
-        categorical_max_unique=categorical_max_unique,
+        df, target_col, id_col, drop_cols, categorical_max_unique
     )
 
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=float(test_size), random_state=seed, stratify=y
+        X, y, test_size=test_size, random_state=seed, stratify=y
     )
 
-    if model != "lgbm":
-        raise ValueError("CP-4 currently expects model: lgbm")
+    X_train2 = _prepare_for_lgbm(X_train, num_cols, cat_cols)
+    X_test2 = _prepare_for_lgbm(X_test, num_cols, cat_cols)
 
-    X_train2 = _prepare_for_lgbm(X_train, num_cols=num_cols, cat_cols=cat_cols)
-    X_test2 = _prepare_for_lgbm(X_test, num_cols=num_cols, cat_cols=cat_cols)
-
-    clf = _build_lgbm(seed=seed, class_weight=class_weight, lgbm_params=lgbm_params)
-
-    # Tell LightGBM which columns are categorical (names work with pandas DF)
+    clf = _build_lgbm(seed, class_weight, lgbm_params)
     clf.fit(X_train2, y_train, categorical_feature=cat_cols)
 
     y_prob = clf.predict_proba(X_test2)[:, 1].astype(float)
 
-    roc_auc = float(roc_auc_score(y_test, y_prob))
-    pr_auc = float(average_precision_score(y_test, y_prob))
+    # 🔑 REQUIRED FOR CP-5
+    np.save(tables_dir / "y_true.npy", y_test.to_numpy())
+    np.save(tables_dir / "y_prob.npy", y_prob)
 
-    # PR curve
-    prec, rec, _thr = precision_recall_curve(y_test, y_prob)
-    pr_curve = pd.DataFrame({"precision": prec, "recall": rec})
-    pr_curve.to_csv(tables_dir / "pr_curve.csv", index=False)
+    roc_auc = roc_auc_score(y_test, y_prob)
+    pr_auc = average_precision_score(y_test, y_prob)
+
+    prec, rec, _ = precision_recall_curve(y_test, y_prob)
+    pr_curve_df = pd.DataFrame({"precision": prec, "recall": rec})
+    pr_curve_df.to_csv(tables_dir / "pr_curve.csv", index=False)
 
     best_t, thresh_table = _pick_threshold(
-        y_true=y_test.to_numpy(),
-        y_prob=y_prob,
-        metric=threshold_metric,
-        grid_points=threshold_grid_points,
-        min_precision=float(min_precision),
-        min_recall=float(min_recall),
+        y_test.to_numpy(),
+        y_prob,
+        threshold_metric,
+        threshold_grid_points,
+        float(min_precision),
+        float(min_recall),
     )
     thresh_table.to_csv(tables_dir / "thresholds.csv", index=False)
 
     y_pred = (y_prob >= best_t).astype(int)
-    cm = confusion_matrix(y_test, y_pred, labels=[0, 1])
+    cm = confusion_matrix(y_test, y_pred)
 
     metrics = {
         "cp_stage": "cp4",
-        "model": "lgbm",
+        "chosen_threshold": float(best_t),
+        "roc_auc": float(roc_auc),
+        "pr_auc": float(pr_auc),
+        "confusion_matrix": cm.tolist(),
+        "seed": int(seed),
         "rows_used": int(len(df)),
         "test_size": float(test_size),
-        "seed": int(seed),
-        "roc_auc": roc_auc,
-        "pr_auc": pr_auc,
-        "threshold_metric": threshold_metric,
-        "chosen_threshold": float(best_t),
-        "precision_at_t": float(precision_score(y_test, y_pred, zero_division=0)),
-        "recall_at_t": float(recall_score(y_test, y_pred, zero_division=0)),
-        "f1_at_t": float(f1_score(y_test, y_pred, zero_division=0)),
-        "accuracy_at_t": float(accuracy_score(y_test, y_pred)),
-        "confusion_matrix": cm.tolist(),
-        "num_features_raw": int(X.shape[1]),
+        "model": str(model),
+        "class_weight": class_weight,
         "num_cols": int(len(num_cols)),
         "cat_cols": int(len(cat_cols)),
     }
@@ -274,13 +278,13 @@ def run_cp4_thresholding(
     _save_json(run_dir / "metrics.json", metrics)
 
     pd.DataFrame(
-        [{"threshold": best_t, "roc_auc": roc_auc, "pr_auc": pr_auc, "f1": metrics["f1_at_t"]}]
+        [{"threshold": float(best_t), "roc_auc": float(roc_auc), "pr_auc": float(pr_auc)}]
     ).to_csv(tables_dir / "summary.csv", index=False)
 
     return CP4Result(
         metrics=metrics,
         chosen_threshold=float(best_t),
         threshold_table=thresh_table,
-        pr_curve=pr_curve,
+        pr_curve=pr_curve_df,
         confusion=cm,
     )

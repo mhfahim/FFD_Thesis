@@ -1,0 +1,37 @@
+run:
+  name: cp4_li-medium_full
+  seed: 123
+  deterministic: true
+  output_root: outputs
+
+cp4:
+  csv_path: data/raw/kaggle_extracted/LI-Medium_Trans.csv
+  target_col: "Is Laundering"
+
+  max_rows: null
+  test_size: 0.2
+
+  drop_cols:
+    - "Timestamp"
+
+  categorical_max_unique: 200
+
+  model: lgbm
+  class_weight: balanced
+  lgbm:
+    n_estimators: 800
+    learning_rate: 0.05
+    num_leaves: 64
+    max_depth: -1
+    min_child_samples: 100
+    subsample: 0.8
+    colsample_bytree: 0.8
+    reg_alpha: 0.0
+    reg_lambda: 0.0
+
+  threshold_metric: "recall"
+  threshold_grid_points: 101
+  min_precision: 0.10
+  min_recall: 0.0
+
+  output_subdir: cp4

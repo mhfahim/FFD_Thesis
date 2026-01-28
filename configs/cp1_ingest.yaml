@@ -1,0 +1,250 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+import pandas as pd
+
+
+@dataclass
+class AuditResults:
+    manifest: dict
+    schema: dict
+    missingness_csv: Path
+    basic_stats_csv: Path
+    duplicates: dict
+
+
+def _sha256_file(path: Path, block_size: int = 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            b = f.read(block_size)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _discover_data_files(raw_extracted_dir: Path) -> List[Path]:
+    # We accept common Kaggle formats (CSV/Parquet). Expand as needed.
+    exts = {".csv", ".parquet"}
+    files = []
+    for p in raw_extracted_dir.rglob("*"):
+        if p.is_file() and p.suffix.lower() in exts:
+            files.append(p)
+    return sorted(files)
+
+
+def _read_file_in_chunks(
+    path: Path,
+    chunk_rows: int,
+    sample_rows: int,
+) -> Tuple[int, Dict[str, str], Dict[str, int], Dict[str, float], Dict[str, int]]:
+    """
+    Returns:
+      total_rows,
+      inferred_dtypes (col -> dtype str),
+      null_counts (col -> int),
+      sum_values (col -> float for numeric),
+      nonnull_counts_numeric (col -> int for numeric)
+    """
+    total_rows = 0
+    inferred_dtypes: Dict[str, str] = {}
+    null_counts: Dict[str, int] = {}
+    sum_values: Dict[str, float] = {}
+    nonnull_counts_numeric: Dict[str, int] = {}
+
+    if path.suffix.lower() == ".parquet":
+        df = pd.read_parquet(path)
+        if sample_rows > 0:
+            df = df.head(sample_rows)
+        total_rows = len(df)
+        inferred_dtypes = {c: str(df[c].dtype) for c in df.columns}
+        for c in df.columns:
+            null_counts[c] = int(df[c].isna().sum())
+        num_cols = df.select_dtypes(include="number").columns
+        for c in num_cols:
+            s = df[c].dropna()
+            sum_values[c] = float(s.sum()) if len(s) else 0.0
+            nonnull_counts_numeric[c] = int(s.shape[0])
+        return total_rows, inferred_dtypes, null_counts, sum_values, nonnull_counts_numeric
+
+    # CSV: chunked
+    # NOTE: We read as pandas default; schema stabilizes across full dataset later.
+    reader = pd.read_csv(path, chunksize=chunk_rows, low_memory=False)
+    for chunk in reader:
+        if sample_rows > 0:
+            # take only enough rows then stop
+            remaining = sample_rows - total_rows
+            if remaining <= 0:
+                break
+            chunk = chunk.head(remaining)
+
+        total_rows += len(chunk)
+
+        # dtypes (best effort)
+        for c in chunk.columns:
+            inferred_dtypes.setdefault(c, str(chunk[c].dtype))
+
+        # missingness
+        for c in chunk.columns:
+            null_counts[c] = null_counts.get(c, 0) + int(chunk[c].isna().sum())
+
+        # numeric sums for basic stats
+        num_cols = chunk.select_dtypes(include="number").columns
+        for c in num_cols:
+            s = chunk[c].dropna()
+            sum_values[c] = sum_values.get(c, 0.0) + (float(s.sum()) if len(s) else 0.0)
+            nonnull_counts_numeric[c] = nonnull_counts_numeric.get(c, 0) + int(s.shape[0])
+
+        if sample_rows > 0 and total_rows >= sample_rows:
+            break
+
+    return total_rows, inferred_dtypes, null_counts, sum_values, nonnull_counts_numeric
+
+
+def run_cp1_ingest_and_audit(
+    raw_extracted_dir: str,
+    interim_dir: str,
+    audit_dir: Path,
+    max_files: Optional[int],
+    sample_rows_per_file: int,
+    chunk_rows: int,
+    write_interim_parquet: bool,
+) -> AuditResults:
+    raw_extracted_dir_p = Path(raw_extracted_dir)
+    interim_dir_p = Path(interim_dir)
+    interim_dir_p.mkdir(parents=True, exist_ok=True)
+    audit_dir.mkdir(parents=True, exist_ok=True)
+
+    files = _discover_data_files(raw_extracted_dir_p)
+    if max_files is not None:
+        files = files[: int(max_files)]
+
+    manifest_entries = []
+    global_schema: Dict[str, Dict[str, str]] = {}  # col -> {dtype_examples}
+    global_nulls: Dict[str, int] = {}
+    global_rows = 0
+
+    # Simple duplicate detection at file level via SHA
+    sha_to_paths: Dict[str, List[str]] = {}
+
+    # For basic numeric mean estimate = sum / count
+    global_sum: Dict[str, float] = {}
+    global_nonnull_numeric: Dict[str, int] = {}
+
+    for fp in files:
+        sha = _sha256_file(fp)
+        sha_to_paths.setdefault(sha, []).append(str(fp))
+
+        rows, dtypes, nulls, sums, nonnulls_num = _read_file_in_chunks(
+            fp, chunk_rows=chunk_rows, sample_rows=sample_rows_per_file
+        )
+
+        global_rows += rows
+        for c, t in dtypes.items():
+            global_schema.setdefault(c, {})
+            global_schema[c][t] = "seen"
+
+        for c, n in nulls.items():
+            global_nulls[c] = global_nulls.get(c, 0) + int(n)
+
+        for c, s in sums.items():
+            global_sum[c] = global_sum.get(c, 0.0) + float(s)
+        for c, k in nonnulls_num.items():
+            global_nonnull_numeric[c] = global_nonnull_numeric.get(c, 0) + int(k)
+
+        manifest_entries.append(
+            {
+                "path": str(fp),
+                "sha256": sha,
+                "rows_counted": rows,
+                "sample_rows_per_file": sample_rows_per_file,
+                "suffix": fp.suffix.lower(),
+            }
+        )
+
+        # Optional: write interim parquet copy for heavy CSVs (later stages will use these)
+        if write_interim_parquet and fp.suffix.lower() == ".csv":
+            # Write a lightweight parquet snapshot (sampled if sample_rows_per_file>0)
+            # NOTE: CP-1 is not full transformation; it's a staging aid.
+            df_full = pd.read_csv(fp, low_memory=False)
+            if sample_rows_per_file > 0:
+                df_full = df_full.head(sample_rows_per_file)
+            out_name = fp.stem + ".parquet"
+            df_full.to_parquet(interim_dir_p / out_name, index=False)
+
+    # Write manifest.json
+    manifest = {
+        "raw_extracted_dir": str(raw_extracted_dir_p),
+        "files_found": len(files),
+        "global_rows_counted": int(global_rows),
+        "sample_rows_per_file": int(sample_rows_per_file),
+        "entries": manifest_entries,
+    }
+    (audit_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # Write schema.json (columns and observed dtypes)
+    schema = {"columns": {c: list(dtypes.keys()) for c, dtypes in global_schema.items()}}
+    (audit_dir / "schema.json").write_text(json.dumps(schema, indent=2), encoding="utf-8")
+
+    # Write missingness.csv
+    miss_path = audit_dir / "missingness.csv"
+    with miss_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["column", "null_count"])
+        for c, n in sorted(global_nulls.items(), key=lambda x: (-x[1], x[0])):
+            w.writerow([c, int(n)])
+
+    # Write basic_stats.csv (very minimal: numeric means)
+    stats_path = audit_dir / "basic_stats.csv"
+    with stats_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["numeric_column", "non_null_count", "sum", "mean"])
+        for c in sorted(global_sum.keys()):
+            cnt = global_nonnull_numeric.get(c, 0)
+            s = global_sum.get(c, 0.0)
+            mean = (s / cnt) if cnt else 0.0
+            w.writerow([c, int(cnt), float(s), float(mean)])
+
+    # Duplicates report
+    dups = {sha: paths for sha, paths in sha_to_paths.items() if len(paths) > 1}
+    duplicates = {"duplicate_sha_groups": dups, "num_duplicate_groups": len(dups)}
+    (audit_dir / "duplicates.json").write_text(json.dumps(duplicates, indent=2), encoding="utf-8")
+
+    # Human-readable audit summary
+    readme = audit_dir / "README_audit.md"
+    readme.write_text(
+        "\n".join(
+            [
+                "# CP-1 Data Integrity Report",
+                "",
+                f"- Raw extracted dir: `{raw_extracted_dir_p}`",
+                f"- Files found: **{len(files)}**",
+                f"- Rows counted (may be sampled): **{global_rows}**",
+                f"- Sampling per file: **{sample_rows_per_file}** (0 = full scan)",
+                "",
+                "## Outputs",
+                "- `manifest.json`: file list + sha256 + rows counted",
+                "- `schema.json`: columns + observed dtypes",
+                "- `missingness.csv`: null counts per column",
+                "- `basic_stats.csv`: minimal numeric means",
+                "- `duplicates.json`: exact duplicate files by sha256",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    return AuditResults(
+        manifest=manifest,
+        schema=schema,
+        missingness_csv=miss_path,
+        basic_stats_csv=stats_path,
+        duplicates=duplicates,
+    )
